@@ -23,11 +23,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1186,6 +1188,133 @@ func TestContext(t *testing.T) {
 		return m.Current() != nil
 	}, 10*time.Second, time.Microsecond, "current certificate")
 	require.Contains(t, logger.GetSink().(ktesting.Underlier).GetBuffer().String(), "certificate: Rotating certificates", "contextual log output from manager.rotateCerts")
+}
+
+func TestTemplateChangeInterruptsWaitForCertificate(t *testing.T) {
+	defer func(d time.Duration) { certificateWaitTimeout = d }(certificateWaitTimeout)
+	certificateWaitTimeout = time.Minute
+
+	template1 := &x509.CertificateRequest{
+		Subject: pkix.Name{
+			Organization: []string{"system:nodes"},
+			CommonName:   "system:node:fake-node-name-1",
+		},
+	}
+	template2 := &x509.CertificateRequest{
+		Subject: pkix.Name{
+			Organization: []string{"system:nodes"},
+			CommonName:   "system:node:fake-node-name-2",
+		},
+	}
+
+	var templateMu sync.Mutex
+	currentTemplate := template1
+	getTemplate := func() *x509.CertificateRequest {
+		templateMu.Lock()
+		defer templateMu.Unlock()
+		return currentTemplate
+	}
+
+	var createCount atomic.Int32
+	var requestedMu sync.Mutex
+	var requestedCommonNames []string
+	firstCreateStarted := make(chan struct{})
+	releaseFirstCreate := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirstCreate) }) }
+	defer release()
+
+	f := fake.NewSimpleClientset()
+	f.PrependReactor("create", "certificatesigningrequests", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		var reqPEM []byte
+		switch obj := action.(clienttesting.CreateAction).GetObject().(type) {
+		case *certificatesv1.CertificateSigningRequest:
+			reqPEM = obj.Spec.Request
+		case *certificatesv1beta1.CertificateSigningRequest:
+			reqPEM = obj.Spec.Request
+		default:
+			return false, nil, nil
+		}
+		block, _ := pem.Decode(reqPEM)
+		parsed, err := x509.ParseCertificateRequest(block.Bytes)
+		if err != nil {
+			return true, nil, err
+		}
+		requestedMu.Lock()
+		requestedCommonNames = append(requestedCommonNames, parsed.Subject.CommonName)
+		requestedMu.Unlock()
+		if createCount.Add(1) == 1 {
+			close(firstCreateStarted)
+			<-releaseFirstCreate
+		}
+		switch action.GetResource().Version {
+		case "v1":
+			return true, &certificatesv1.CertificateSigningRequest{ObjectMeta: metav1.ObjectMeta{UID: "fake-uid"}}, nil
+		case "v1beta1":
+			return true, &certificatesv1beta1.CertificateSigningRequest{ObjectMeta: metav1.ObjectMeta{UID: "fake-uid"}}, nil
+		default:
+			return false, nil, nil
+		}
+	})
+	f.PrependReactor("list", "certificatesigningrequests", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		switch action.GetResource().Version {
+		case "v1":
+			return true, &certificatesv1.CertificateSigningRequestList{Items: []certificatesv1.CertificateSigningRequest{{ObjectMeta: metav1.ObjectMeta{UID: "fake-uid"}}}}, nil
+		case "v1beta1":
+			return true, &certificatesv1beta1.CertificateSigningRequestList{Items: []certificatesv1beta1.CertificateSigningRequest{{ObjectMeta: metav1.ObjectMeta{UID: "fake-uid"}}}}, nil
+		default:
+			return false, nil, nil
+		}
+	})
+	f.PrependWatchReactor("certificatesigningrequests", func(action clienttesting.Action) (bool, watch.Interface, error) {
+		if createCount.Load() < 2 {
+			return true, watch.NewFake(), nil
+		}
+		return true, &fakeWatch{
+			version:        action.GetResource().Version,
+			certificatePEM: apiServerCertData.certificatePEM,
+		}, nil
+	})
+
+	store := &fakeStore{}
+	m, err := NewManager(&Config{
+		GetTemplate:      getTemplate,
+		Usages:           []certificatesv1.KeyUsage{},
+		CertificateStore: store,
+		ClientsetFn: func(_ *tls.Certificate) (clientset.Interface, error) {
+			return f, nil
+		},
+	})
+	require.NoError(t, err, "initialize the certificate manager")
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		m.(*manager).run()
+	}()
+	defer m.Stop()
+
+	select {
+	case <-firstCreateStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the first CSR create call")
+	}
+
+	templateMu.Lock()
+	currentTemplate = template2
+	templateMu.Unlock()
+	release()
+
+	require.Eventually(t, func() bool {
+		return m.Current() != nil
+	}, 15*time.Second, 50*time.Millisecond, "certificate for the changed template should be obtained well before certificateWaitTimeout expires")
+
+	requestedMu.Lock()
+	defer requestedMu.Unlock()
+	require.GreaterOrEqual(t, len(requestedCommonNames), 2, "a second CSR should have been submitted after the template change")
+	require.Equal(t, template2.Subject.CommonName, requestedCommonNames[len(requestedCommonNames)-1], "the retried CSR should use the changed template")
 }
 
 // testGenerateECKeyPEM1 is a EC P-256 private key fixture.
