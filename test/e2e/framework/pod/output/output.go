@@ -36,7 +36,7 @@ import (
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 )
 
-// DEPRECATED constants. Use the timeouts in framework.Framework instead.
+// Deprecated: use the timeouts in framework.Framework instead.
 const (
 	// Poll is how often to Poll pods, nodes and claims.
 	Poll = 2 * time.Second

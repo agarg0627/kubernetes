@@ -68,6 +68,7 @@ func WrapForHTTP1Or2(decorator UserProvidedDecorator) http.ResponseWriter {
 	//
 	// The CloseNotifier interface is implemented by ResponseWriters which allow detecting
 	// when the underlying connection has gone away.
+	//
 	// Deprecated: the CloseNotifier interface predates Go's context package.
 	// New code should use Request.Context instead.
 	inner := decorator.Unwrap()

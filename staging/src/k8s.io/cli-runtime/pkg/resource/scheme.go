@@ -32,7 +32,8 @@ import (
 
 // dynamicCodec is a codec that wraps the standard unstructured codec
 // with special handling for Status objects.
-// Deprecated only used by test code and its wrong
+//
+// Deprecated: only used by test code and its wrong
 type dynamicCodec struct{}
 
 func (dynamicCodec) Decode(data []byte, gvk *schema.GroupVersionKind, obj runtime.Object) (runtime.Object, *schema.GroupVersionKind, error) {

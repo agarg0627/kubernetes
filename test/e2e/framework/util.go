@@ -54,7 +54,7 @@ import (
 	watchtools "k8s.io/client-go/tools/watch"
 )
 
-// DEPRECATED constants. Use the timeouts in framework.Framework instead.
+// Deprecated: use the timeouts in framework.Framework instead.
 const (
 	// PodListTimeout is how long to wait for the pod to be listable.
 	PodListTimeout = time.Minute

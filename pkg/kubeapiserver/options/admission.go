@@ -39,7 +39,7 @@ import (
 type AdmissionOptions struct {
 	// GenericAdmission holds the generic admission options.
 	GenericAdmission *genericoptions.AdmissionOptions
-	// DEPRECATED flag, should use EnabledAdmissionPlugins and DisabledAdmissionPlugins.
+	// Deprecated: use EnabledAdmissionPlugins and DisabledAdmissionPlugins.
 	// They are mutually exclusive, specify both will lead to an error.
 	PluginNames []string
 }

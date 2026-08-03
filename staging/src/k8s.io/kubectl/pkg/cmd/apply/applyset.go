@@ -60,7 +60,8 @@ const (
 	// When present, the value of this annotation must be a comma separated list of the group-resources,
 	// in the fully-qualified name format, i.e. <resourcename>.<group>.
 	// Example value: "certificates.cert-manager.io,configmaps,deployments.apps,secrets,services"
-	// Deprecated and replaced by ApplySetGKsAnnotation, support for this can be removed in applyset beta or GA.
+	//
+	// Deprecated: replaced by ApplySetGKsAnnotation, support for this can be removed in applyset beta or GA.
 	DeprecatedApplySetGRsAnnotation = "applyset.kubernetes.io/contains-group-resources"
 
 	// ApplySetGKsAnnotation is a list of group-kinds used to optimize listing of ApplySet member objects.
