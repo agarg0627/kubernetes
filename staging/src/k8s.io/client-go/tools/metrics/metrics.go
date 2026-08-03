@@ -22,24 +22,29 @@ import (
 	"context"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var (
-	registerMetrics      sync.Once
-	ensureRegisteredOnce sync.Once
-	// ensureRegisteredFn, if set via RegisterOpts.RegisterFn, is invoked
-	// exactly once before any rest client is constructed. Adapter packages
-	// (e.g. k8s.io/component-base/metrics/prometheus/restclient) install
-	// this callback in their init() so that the actual registration with
-	// legacyregistry — and the metric Create() that reads
+	registerLock sync.Mutex
+	// registerFns holds the callbacks installed via RegisterOpts.RegisterFn,
+	// each invoked exactly once before any rest client is constructed. Adapter
+	// packages (e.g. k8s.io/component-base/metrics/prometheus/restclient)
+	// install their callback in their init() so that the actual registration
+	// with legacyregistry — and the metric Create() that reads
 	// feature-gate-derived options like NativeHistograms — happens at
 	// runtime rather than at init() time. See EnsureRegistered for the
 	// caller-side contract.
-	ensureRegisteredFn func()
+	registerFns atomic.Pointer[[]*registerFn]
 )
 
-// EnsureRegistered invokes the callback installed via RegisterOpts.RegisterFn (if
+type registerFn struct {
+	once sync.Once
+	fn   func()
+}
+
+// EnsureRegistered invokes each callback installed via RegisterOpts.RegisterFn (if
 // any) exactly once. Callers should treat it as idempotent; subsequent calls are
 // effectively free.
 //
@@ -52,8 +57,10 @@ var (
 // series is visible to Promteheus scrapes from process startup rather than
 // appearing only after the first request.
 func EnsureRegistered() {
-	if ensureRegisteredFn != nil {
-		ensureRegisteredOnce.Do(ensureRegisteredFn)
+	if p := registerFns.Load(); p != nil {
+		for _, r := range *p {
+			r.once.Do(r.fn)
+		}
 	}
 }
 
@@ -134,45 +141,64 @@ type TransportCacheGCCallsMetric interface {
 }
 
 var (
+	clientCertExpiry             = &expiryMulticaster{}
+	clientCertRotationAge        = &durationMulticaster{}
+	requestLatency               = &latencyMulticaster{}
+	resolverLatency              = &resolverLatencyMulticaster{}
+	requestSize                  = &sizeMulticaster{}
+	responseSize                 = &sizeMulticaster{}
+	rateLimiterLatency           = &latencyMulticaster{}
+	requestResult                = &resultMulticaster{}
+	execPluginCalls              = &callsMulticaster{}
+	execPluginPolicyCalls        = &policyCallsMulticaster{}
+	requestRetry                 = &retryMulticaster{}
+	transportCacheEntries        = &transportCacheMulticaster{}
+	transportCreateCalls         = &transportCreateCallsMulticaster{}
+	transportCAReloads           = &transportCAReloadsMulticaster{}
+	transportCertRotationGCCalls = &transportCertRotationGCCallsMulticaster{}
+	transportCacheGCCalls        = &transportCacheGCCallsMulticaster{}
+)
+
+var (
 	// ClientCertExpiry is the expiry time of a client certificate
-	ClientCertExpiry ExpiryMetric = noopExpiry{}
+	ClientCertExpiry ExpiryMetric = clientCertExpiry
 	// ClientCertRotationAge is the age of a certificate that has just been rotated.
-	ClientCertRotationAge DurationMetric = noopDuration{}
+	ClientCertRotationAge DurationMetric = clientCertRotationAge
 	// RequestLatency is the latency metric that rest clients will update.
-	RequestLatency LatencyMetric = noopLatency{}
+	RequestLatency LatencyMetric = requestLatency
 	// ResolverLatency is the latency metric that DNS resolver will update
-	ResolverLatency ResolverLatencyMetric = noopResolverLatency{}
+	ResolverLatency ResolverLatencyMetric = resolverLatency
 	// RequestSize is the request size metric that rest clients will update.
-	RequestSize SizeMetric = noopSize{}
+	RequestSize SizeMetric = requestSize
 	// ResponseSize is the response size metric that rest clients will update.
-	ResponseSize SizeMetric = noopSize{}
+	ResponseSize SizeMetric = responseSize
 	// RateLimiterLatency is the client side rate limiter latency metric.
-	RateLimiterLatency LatencyMetric = noopLatency{}
+	RateLimiterLatency LatencyMetric = rateLimiterLatency
 	// RequestResult is the result metric that rest clients will update.
-	RequestResult ResultMetric = noopResult{}
+	RequestResult ResultMetric = requestResult
 	// ExecPluginCalls is the number of calls made to an exec plugin, partitioned by
 	// exit code and call status.
-	ExecPluginCalls CallsMetric = noopCalls{}
+	ExecPluginCalls CallsMetric = execPluginCalls
 	// ExecPluginPolicyCalls is the number of plugin policy check calls, partitioned
 	// by {"allowed", "denied"}
-	ExecPluginPolicyCalls PolicyCallsMetric = noopPolicy{}
+	ExecPluginPolicyCalls PolicyCallsMetric = execPluginPolicyCalls
 	// RequestRetry is the retry metric that tracks the number of
 	// retries sent to the server.
-	RequestRetry RetryMetric = noopRetry{}
+	RequestRetry RetryMetric = requestRetry
 	// TransportCacheEntries is the metric that tracks the number of entries in the
 	// internal transport cache.
-	TransportCacheEntries TransportCacheMetric = noopTransportCache{}
+	TransportCacheEntries TransportCacheMetric = transportCacheEntries
 	// TransportCreateCalls is the metric that counts the number of times a new transport
 	// is created
-	TransportCreateCalls TransportCreateCallsMetric = noopTransportCreateCalls{}
+	TransportCreateCalls TransportCreateCallsMetric = transportCreateCalls
 	// TransportCAReloads is the metric that counts the number of times a CA reload is attempted
-	TransportCAReloads TransportCAReloadsMetric = noopTransportCAReloads{}
+	TransportCAReloads TransportCAReloadsMetric = transportCAReloads
 	// TransportCertRotationGCCalls counts the number of times a cert rotation goroutine
 	// cancel func is called via GC cleanup
-	TransportCertRotationGCCalls TransportCertRotationGCCallsMetric = noopTransportCertRotationGCCalls{}
+	TransportCertRotationGCCalls TransportCertRotationGCCallsMetric = transportCertRotationGCCalls
 	// TransportCacheGCCalls counts the number of times a GC cleanup attempts
 	// to delete a transport cache entry, partitioned by result: deleted, skipped.
-	TransportCacheGCCalls TransportCacheGCCallsMetric = noopTransportCacheGCCalls{}
+	TransportCacheGCCalls TransportCacheGCCallsMetric = transportCacheGCCalls
 )
 
 // RegisterOpts contains all the metrics to register. Metrics may be nil.
@@ -201,117 +227,213 @@ type RegisterOpts struct {
 	RegisterFn func()
 }
 
-// Register registers metrics for the rest client to use. This can
-// only be called once.
+// Register registers metrics for the rest client to use. It may be
+// called multiple times; every non-nil metric in every call is
+// registered, and each registered metric receives all observations.
+// Callers registering the same underlying metric more than once will
+// receive duplicate observations and are responsible for guarding
+// against that themselves.
 func Register(opts RegisterOpts) {
-	registerMetrics.Do(func() {
-		if opts.ClientCertExpiry != nil {
-			ClientCertExpiry = opts.ClientCertExpiry
+	registerLock.Lock()
+	defer registerLock.Unlock()
+	if opts.ClientCertExpiry != nil {
+		clientCertExpiry.add(opts.ClientCertExpiry)
+	}
+	if opts.ClientCertRotationAge != nil {
+		clientCertRotationAge.add(opts.ClientCertRotationAge)
+	}
+	if opts.RequestLatency != nil {
+		requestLatency.add(opts.RequestLatency)
+	}
+	if opts.ResolverLatency != nil {
+		resolverLatency.add(opts.ResolverLatency)
+	}
+	if opts.RequestSize != nil {
+		requestSize.add(opts.RequestSize)
+	}
+	if opts.ResponseSize != nil {
+		responseSize.add(opts.ResponseSize)
+	}
+	if opts.RateLimiterLatency != nil {
+		rateLimiterLatency.add(opts.RateLimiterLatency)
+	}
+	if opts.RequestResult != nil {
+		requestResult.add(opts.RequestResult)
+	}
+	if opts.ExecPluginCalls != nil {
+		execPluginCalls.add(opts.ExecPluginCalls)
+	}
+	if opts.ExecPluginPolicyCalls != nil {
+		execPluginPolicyCalls.add(opts.ExecPluginPolicyCalls)
+	}
+	if opts.RequestRetry != nil {
+		requestRetry.add(opts.RequestRetry)
+	}
+	if opts.TransportCacheEntries != nil {
+		transportCacheEntries.add(opts.TransportCacheEntries)
+	}
+	if opts.TransportCreateCalls != nil {
+		transportCreateCalls.add(opts.TransportCreateCalls)
+	}
+	if opts.TransportCAReloads != nil {
+		transportCAReloads.add(opts.TransportCAReloads)
+	}
+	if opts.TransportCertRotationGCCalls != nil {
+		transportCertRotationGCCalls.add(opts.TransportCertRotationGCCalls)
+	}
+	if opts.TransportCacheGCCalls != nil {
+		transportCacheGCCalls.add(opts.TransportCacheGCCalls)
+	}
+	if opts.RegisterFn != nil {
+		var fns []*registerFn
+		if p := registerFns.Load(); p != nil {
+			fns = append(fns, *p...)
 		}
-		if opts.ClientCertRotationAge != nil {
-			ClientCertRotationAge = opts.ClientCertRotationAge
-		}
-		if opts.RequestLatency != nil {
-			RequestLatency = opts.RequestLatency
-		}
-		if opts.ResolverLatency != nil {
-			ResolverLatency = opts.ResolverLatency
-		}
-		if opts.RequestSize != nil {
-			RequestSize = opts.RequestSize
-		}
-		if opts.ResponseSize != nil {
-			ResponseSize = opts.ResponseSize
-		}
-		if opts.RateLimiterLatency != nil {
-			RateLimiterLatency = opts.RateLimiterLatency
-		}
-		if opts.RequestResult != nil {
-			RequestResult = opts.RequestResult
-		}
-		if opts.ExecPluginCalls != nil {
-			ExecPluginCalls = opts.ExecPluginCalls
-		}
-		if opts.ExecPluginPolicyCalls != nil {
-			ExecPluginCalls = opts.ExecPluginCalls
-		}
-		if opts.RequestRetry != nil {
-			RequestRetry = opts.RequestRetry
-		}
-		if opts.TransportCacheEntries != nil {
-			TransportCacheEntries = opts.TransportCacheEntries
-		}
-		if opts.TransportCreateCalls != nil {
-			TransportCreateCalls = opts.TransportCreateCalls
-		}
-		if opts.TransportCAReloads != nil {
-			TransportCAReloads = opts.TransportCAReloads
-		}
-		if opts.TransportCertRotationGCCalls != nil {
-			TransportCertRotationGCCalls = opts.TransportCertRotationGCCalls
-		}
-		if opts.TransportCacheGCCalls != nil {
-			TransportCacheGCCalls = opts.TransportCacheGCCalls
-		}
-		if opts.RegisterFn != nil {
-			ensureRegisteredFn = opts.RegisterFn
-		}
-	})
+		fns = append(fns, &registerFn{fn: opts.RegisterFn})
+		registerFns.Store(&fns)
+	}
 }
 
-type noopDuration struct{}
-
-func (noopDuration) Observe(time.Duration) {}
-
-type noopExpiry struct{}
-
-func (noopExpiry) Set(*time.Time) {}
-
-type noopLatency struct{}
-
-func (noopLatency) Observe(context.Context, string, url.URL, time.Duration) {}
-
-type noopResolverLatency struct{}
-
-func (n noopResolverLatency) Observe(ctx context.Context, host string, latency time.Duration) {
+type multicaster[T any] struct {
+	impls atomic.Pointer[[]T]
 }
 
-type noopSize struct{}
+func (m *multicaster[T]) add(impl T) {
+	var impls []T
+	if p := m.impls.Load(); p != nil {
+		impls = append(impls, *p...)
+	}
+	impls = append(impls, impl)
+	m.impls.Store(&impls)
+}
 
-func (noopSize) Observe(context.Context, string, string, float64) {}
+func (m *multicaster[T]) get() []T {
+	if p := m.impls.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
 
-type noopResult struct{}
+type durationMulticaster struct{ multicaster[DurationMetric] }
 
-func (noopResult) Increment(context.Context, string, string, string) {}
+func (m *durationMulticaster) Observe(duration time.Duration) {
+	for _, impl := range m.get() {
+		impl.Observe(duration)
+	}
+}
 
-type noopCalls struct{}
+type expiryMulticaster struct{ multicaster[ExpiryMetric] }
 
-func (noopCalls) Increment(int, string) {}
+func (m *expiryMulticaster) Set(expiry *time.Time) {
+	for _, impl := range m.get() {
+		impl.Set(expiry)
+	}
+}
 
-type noopPolicy struct{}
+type latencyMulticaster struct{ multicaster[LatencyMetric] }
 
-func (noopPolicy) Increment(string) {}
+func (m *latencyMulticaster) Observe(ctx context.Context, verb string, u url.URL, latency time.Duration) {
+	for _, impl := range m.get() {
+		impl.Observe(ctx, verb, u, latency)
+	}
+}
 
-type noopRetry struct{}
+type resolverLatencyMulticaster struct {
+	multicaster[ResolverLatencyMetric]
+}
 
-func (noopRetry) IncrementRetry(context.Context, string, string, string) {}
+func (m *resolverLatencyMulticaster) Observe(ctx context.Context, host string, latency time.Duration) {
+	for _, impl := range m.get() {
+		impl.Observe(ctx, host, latency)
+	}
+}
 
-type noopTransportCache struct{}
+type sizeMulticaster struct{ multicaster[SizeMetric] }
 
-func (noopTransportCache) Observe(int) {}
+func (m *sizeMulticaster) Observe(ctx context.Context, verb string, host string, size float64) {
+	for _, impl := range m.get() {
+		impl.Observe(ctx, verb, host, size)
+	}
+}
 
-type noopTransportCreateCalls struct{}
+type resultMulticaster struct{ multicaster[ResultMetric] }
 
-func (noopTransportCreateCalls) Increment(string) {}
+func (m *resultMulticaster) Increment(ctx context.Context, code string, method string, host string) {
+	for _, impl := range m.get() {
+		impl.Increment(ctx, code, method, host)
+	}
+}
 
-type noopTransportCAReloads struct{}
+type callsMulticaster struct{ multicaster[CallsMetric] }
 
-func (noopTransportCAReloads) Increment(result, reason string) {}
+func (m *callsMulticaster) Increment(exitCode int, callStatus string) {
+	for _, impl := range m.get() {
+		impl.Increment(exitCode, callStatus)
+	}
+}
 
-type noopTransportCertRotationGCCalls struct{}
+type policyCallsMulticaster struct{ multicaster[PolicyCallsMetric] }
 
-func (noopTransportCertRotationGCCalls) Increment() {}
+func (m *policyCallsMulticaster) Increment(status string) {
+	for _, impl := range m.get() {
+		impl.Increment(status)
+	}
+}
 
-type noopTransportCacheGCCalls struct{}
+type retryMulticaster struct{ multicaster[RetryMetric] }
 
-func (noopTransportCacheGCCalls) Increment(string) {}
+func (m *retryMulticaster) IncrementRetry(ctx context.Context, code string, method string, host string) {
+	for _, impl := range m.get() {
+		impl.IncrementRetry(ctx, code, method, host)
+	}
+}
+
+type transportCacheMulticaster struct {
+	multicaster[TransportCacheMetric]
+}
+
+func (m *transportCacheMulticaster) Observe(value int) {
+	for _, impl := range m.get() {
+		impl.Observe(value)
+	}
+}
+
+type transportCreateCallsMulticaster struct {
+	multicaster[TransportCreateCallsMetric]
+}
+
+func (m *transportCreateCallsMulticaster) Increment(result string) {
+	for _, impl := range m.get() {
+		impl.Increment(result)
+	}
+}
+
+type transportCAReloadsMulticaster struct {
+	multicaster[TransportCAReloadsMetric]
+}
+
+func (m *transportCAReloadsMulticaster) Increment(result, reason string) {
+	for _, impl := range m.get() {
+		impl.Increment(result, reason)
+	}
+}
+
+type transportCertRotationGCCallsMulticaster struct {
+	multicaster[TransportCertRotationGCCallsMetric]
+}
+
+func (m *transportCertRotationGCCallsMulticaster) Increment() {
+	for _, impl := range m.get() {
+		impl.Increment()
+	}
+}
+
+type transportCacheGCCallsMulticaster struct {
+	multicaster[TransportCacheGCCallsMetric]
+}
+
+func (m *transportCacheGCCallsMulticaster) Increment(result string) {
+	for _, impl := range m.get() {
+		impl.Increment(result)
+	}
+}
